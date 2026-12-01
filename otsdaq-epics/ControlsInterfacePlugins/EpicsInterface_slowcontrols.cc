@@ -736,14 +736,14 @@ void EpicsInterface::loadListOfPVs()
 		                                "options",
 		                                nullptr};
 		const char* const values[]   = {
-            host.c_str(),
-            port.c_str(),
-            dbname == "" ? "dcs_archive" : dbname.c_str(),
-            user.c_str(),
-            password.c_str(),
-            "5",
-            "-c statement_timeout=20000 -c default_transaction_read_only=on",
-            nullptr};
+		    host.c_str(),
+		    port.c_str(),
+		    dbname == "" ? "dcs_archive" : dbname.c_str(),
+		    user.c_str(),
+		    password.c_str(),
+		    "5",
+		    "-c statement_timeout=20000 -c default_transaction_read_only=on",
+		    nullptr};
 		readerConn = PQconnectdbParams(keywords, values, 0 /*expand_dbname*/);
 		if(PQstatus(readerConn) == CONNECTION_OK)
 		{
@@ -864,11 +864,11 @@ void EpicsInterface::createChannel(const std::string& pvName)
 	             << mapOfPVInfo_.find(pvName)->second->channelID << __E__;
 
 	if(mapOfPVInfo_.find(pvName)->second != NULL)  // Check to see if the pvName
-	                                               // maps to a null pointer so we
-	                                               // don't have any errors
+		                                           // maps to a null pointer so we
+		                                           // don't have any errors
 		if(mapOfPVInfo_.find(pvName)->second->channelID !=
 		   NULL)  // channel might exist, subscription doesn't so create a
-		    // subscription
+		// subscription
 		{
 			// if state of channel is connected then done, use it
 			if(ca_state(mapOfPVInfo_.find(pvName)->second->channelID) == cs_conn)
@@ -1380,11 +1380,11 @@ std::array<std::string, 9> EpicsInterface::getSettings(const std::string& pvName
 			}
 
 		if(mapOfPVInfo_.find(pvName)->second != NULL)  // Check to see if the pvName
-		                                               // maps to a null pointer so
-		                                               // we don't have any errors
+			                                           // maps to a null pointer so
+			                                           // we don't have any errors
 			if(mapOfPVInfo_.find(pvName)->second->channelID !=
 			   NULL)  // channel might exist, subscription doesn't so create a
-			    // subscription
+			// subscription
 			{
 				// dbr_ctrl_char* set = &mapOfPVInfo_.find(pvName)->second->settings;
 				std::lock_guard<std::mutex> lock(pvDataMutex_);
@@ -1804,14 +1804,14 @@ PGconn* connectArchiveReader(std::string& problem)
 	                                "options",
 	                                nullptr};
 	const char* const values[]   = {
-        host.c_str(),
-        port.c_str(),
-        dbname.c_str(),
-        user.c_str(),
-        password.c_str(),
-        "5",
-        "-c statement_timeout=20000 -c default_transaction_read_only=on",
-        nullptr};
+	    host.c_str(),
+	    port.c_str(),
+	    dbname.c_str(),
+	    user.c_str(),
+	    password.c_str(),
+	    "5",
+	    "-c statement_timeout=20000 -c default_transaction_read_only=on",
+	    nullptr};
 	PGconn* connection = PQconnectdbParams(keywords, values, 0 /*expand_dbname*/);
 	if(PQstatus(connection) != CONNECTION_OK)
 		problem = "cannot connect: " + firstLine(PQerrorMessage(connection));
@@ -2106,13 +2106,13 @@ std::string EpicsInterface::getAlarmHistoryJSON(const std::string& type,
 		    " ORDER BY id DESC LIMIT " + std::to_string(maxRows);
 		const char* const values[] = {filter.c_str()};
 		res                        = PQexecParams(connection,
-                           sql.c_str(),
-                           1,
-                           nullptr /*paramTypes*/,
-                           values,
-                           nullptr /*paramLengths*/,
-                           nullptr /*paramFormats*/,
-                           0 /*resultFormat text*/);
+		                                          sql.c_str(),
+		                                          1,
+		                                          nullptr /*paramTypes*/,
+		                                          values,
+		                                          nullptr /*paramLengths*/,
+		                                          nullptr /*paramFormats*/,
+		                                          0 /*resultFormat text*/);
 		if(PQresultStatus(res) != PGRES_TUPLES_OK)
 			problem = "query failed: " + firstLine(PQresultErrorMessage(res));
 		else
