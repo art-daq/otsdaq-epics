@@ -999,16 +999,20 @@ void EpicsInterface::subscribeToChannel(const std::string& pvName,
 	//+
 	// pvName);}
 
-	SEVCHK(ca_create_subscription(
-	           dbf_type_to_DBR(mapOfPVInfo_.find(pvName)->second->channelType),
-	           1,
-	           mapOfPVInfo_.find(pvName)->second->channelID,
-	           DBE_VALUE | DBE_ALARM | DBE_PROPERTY,
-	           eventCallback,
-	           this,
-	           &(mapOfPVInfo_.find(pvName)->second->eventID)),
-	       "EpicsInterface::subscribeToChannel() : ca_create_subscription "
-	       "dbf_type_to_DBR");
+	// the value is kept as text: eventCallback() converts DBR_DOUBLE, any other type is
+	//	taken as a string, so an enum PV is read as the name of its state (e.g. ON, as
+	//	caget shows it) and the other numeric types as double
+	const chtype fieldType = mapOfPVInfo_.find(pvName)->second->channelType;
+	SEVCHK(
+	    ca_create_subscription(
+	        (fieldType == DBF_STRING || fieldType == DBF_ENUM) ? DBR_STRING : DBR_DOUBLE,
+	        1,
+	        mapOfPVInfo_.find(pvName)->second->channelID,
+	        DBE_VALUE | DBE_ALARM | DBE_PROPERTY,
+	        eventCallback,
+	        this,
+	        &(mapOfPVInfo_.find(pvName)->second->eventID)),
+	    "EpicsInterface::subscribeToChannel() : ca_create_subscription value");
 
 	// status and severity, with the timestamp of the pv
 	SEVCHK(ca_create_subscription(DBR_TIME_DOUBLE,
