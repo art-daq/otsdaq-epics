@@ -664,11 +664,11 @@ void EpicsInterface::createChannel(const std::string& pvName)
 	             << mapOfPVInfo_.find(pvName)->second->channelID << __E__;
 
 	if(mapOfPVInfo_.find(pvName)->second != NULL)  // Check to see if the pvName
-	                                               // maps to a null pointer so we
-	                                               // don't have any errors
+		                                           // maps to a null pointer so we
+		                                           // don't have any errors
 		if(mapOfPVInfo_.find(pvName)->second->channelID !=
 		   NULL)  // channel might exist, subscription doesn't so create a
-		    // subscription
+		// subscription
 		{
 			// if state of channel is connected then done, use it
 			if(ca_state(mapOfPVInfo_.find(pvName)->second->channelID) == cs_conn)
@@ -1143,11 +1143,11 @@ std::array<std::string, 9> EpicsInterface::getSettings(const std::string& pvName
 		            lowerAlarmLimit = "DC'd", upperControlLimit = "DC'd",
 		            lowerControlLimit = "DC'd";
 		if(mapOfPVInfo_.find(pvName)->second != NULL)  // Check to see if the pvName
-		                                               // maps to a null pointer so
-		                                               // we don't have any errors
+			                                           // maps to a null pointer so
+			                                           // we don't have any errors
 			if(mapOfPVInfo_.find(pvName)->second->channelID !=
 			   NULL)  // channel might exist, subscription doesn't so create a
-			    // subscription
+			// subscription
 			{
 				// dbr_ctrl_char* set = &mapOfPVInfo_.find(pvName)->second->settings;
 				dbr_ctrl_double* set = &mapOfPVInfo_.find(pvName)->second->settings;
