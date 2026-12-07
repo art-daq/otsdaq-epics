@@ -1,2 +1,3 @@
 
 add_subdirectory(ControlsInterfacePlugins)
+add_subdirectory(MessageFacilityPlugins)
