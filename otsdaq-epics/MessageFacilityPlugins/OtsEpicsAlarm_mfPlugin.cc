@@ -53,10 +53,10 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 	{
 		fhicl::TableFragment<mf::service::ELdestination::Config> elDestConfig;
 		fhicl::Atom<std::string>                                 pv{
-            fhicl::Name{"pv"},
-            fhicl::Comment{"PV for the number of messages; the text of the last "
-		                                                   "message goes to <pv>:msg"},
-            "Mu2e:ots:errors"};
+		    fhicl::Name{"pv"},
+		    fhicl::Comment{"PV for the number of messages; the text of the last "
+		                   "message goes to <pv>:msg"},
+		    "Mu2e:ots:errors"};
 		fhicl::Atom<double> interval_s{
 		    fhicl::Name{"interval_s"},
 		    fhicl::Comment{"Minimum time between writes of the PVs [s]"},
@@ -157,7 +157,7 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 				{
 					std::vector<char> text(message.begin(), message.end());
 					const unsigned    size = std::min<unsigned long>(
-                        text.size() + 1, ca_element_count(msgChannel));
+					    text.size() + 1, ca_element_count(msgChannel));
 					text.resize(size, '\0');
 					text[size - 1] = '\0';
 					ca_array_put(DBR_CHAR, size, msgChannel, text.data());
