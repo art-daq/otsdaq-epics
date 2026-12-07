@@ -6,7 +6,13 @@
 //						no message came for one interval (e.g. a longout record that is
 //						a MAJOR alarm when >= 1, so the alarm server raises the alarm)
 //	<pv>:msg		:= text of the last message, as an array of characters (e.g. a
-//						waveform record with FTVL CHAR), with the application and host
+//						waveform record with FTVL CHAR, of e.g. 4096 elements), with the
+//						same information as the records of the former ots error topic:
+//		Error [FSM] [last of 3] | subsystem dcs | owner mu2eshift | gateway host:port |
+//			source <application>@<host> pid <pid> | label <category> | file <file>:<line> |
+//			<message>
+//						(on one line; FSM when it is a state machine failure; the text
+//						is cut to the size of the PV, the message is the last field)
 //
 // Since every ots process loads the same MessageFacility configuration, every process
 // writes the PVs: the counts of different processes overwrite each other, which is
@@ -36,9 +42,11 @@
 #include <cadef.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -72,7 +80,18 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 	{
 		char host[256] = "";
 		gethostname(host, sizeof(host) - 1);
-		host_   = host;
+		host_ = host;
+
+		// as the ots Console did for the ots error topic
+		const char* env         = getenv("OTS_SETUP_TYPE");
+		subsystem_              = env ? env : "";
+		env                     = getenv("OTS_OWNER");
+		owner_                  = env ? env : "";
+		const char* gatewayHost = getenv("OTS_GATEWAY_HOST");
+		const char* gatewayPort = getenv("OTS_MAIN_PORT");
+		gateway_                = std::string(gatewayHost ? gatewayHost : host_) + ":" +
+		                          std::string(gatewayPort ? gatewayPort : "");
+
 		thread_ = std::thread(&ELOtsEpicsAlarm::writeLoop, this);
 	}
 
@@ -88,7 +107,7 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 	}
 
   protected:
-	/// counts the message (the formatted payload is not used)
+	/// counts the message and keeps its text (the formatted payload is not used)
 	void routePayload(std::ostringstream const& /*payload*/,
 	                  mf::ErrorObj const& msg) override
 	{
@@ -101,8 +120,17 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 			text.erase(0, 1);
 
 		const auto& xid = msg.xid();
-		text = xid.severity().getName() + " " + xid.application() + "@" + host_ + " " +
-		       xid.id() + ": " + text;
+		const bool  isFSM =
+		    text.find("Failure performing transition from") != std::string::npos ||
+		    text.find("An asynchronous failure was encountered") != std::string::npos;
+		std::string file = msg.filename();
+		if(file.find('/') != std::string::npos)
+			file = file.substr(file.rfind('/') + 1);
+		text = xid.severity().getName() + (isFSM ? " FSM" : "") + " | subsystem " +
+		       subsystem_ + " | owner " + owner_ + " | gateway " + gateway_ +
+		       " | source " + xid.application() + "@" + host_ + " pid " +
+		       std::to_string(xid.pid()) + " | label " + xid.id() + " | file " + file +
+		       ":" + std::to_string(msg.lineNumber()) + " | " + text;
 
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -155,9 +183,16 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 			{
 				if(count && ca_state(msgChannel) == cs_conn)
 				{
-					std::vector<char> text(message.begin(), message.end());
+					// the number of messages of the interval, after the severity
+					std::string withCount = message;
+					if(count > 1)
+						withCount.insert(std::min(message.find(" |"), message.size()),
+						                 " [last of " + std::to_string(count) + "]");
+					std::vector<char> text(withCount.begin(), withCount.end());
 					const unsigned    size = std::min<unsigned long>(
 					    text.size() + 1, ca_element_count(msgChannel));
+					if(size && size < text.size() + 1 && size > 4)  // cut to the PV size
+						std::fill(text.begin() + size - 4, text.begin() + size - 1, '.');
 					text.resize(size, '\0');
 					text[size - 1] = '\0';
 					ca_array_put(DBR_CHAR, size, msgChannel, text.data());
@@ -192,7 +227,7 @@ class ELOtsEpicsAlarm : public mf::service::ELdestination
 
 	const std::string pv_, msgPv_;
 	const double      interval_;
-	std::string       host_;
+	std::string       host_, subsystem_, owner_, gateway_;
 
 	std::mutex              mutex_;
 	std::condition_variable wakeUp_;
