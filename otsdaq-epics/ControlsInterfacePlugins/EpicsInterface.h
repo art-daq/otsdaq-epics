@@ -122,6 +122,8 @@ class EpicsInterface : public SlowControlsVInterface
 
 	static const size_t 					MAX_CHART_POINTS; 	///< above this the history samples are reduced to buckets
 	static const size_t 					CHART_BUCKET_COUNT;
+	static const double 					SAMPLED_HISTORY_SECONDS; 	///< a longer history is read as samples at regular times
+	static const size_t 					HISTORY_SAMPLE_COUNT; 		///< number of those times
 	static const size_t 					MAX_ALERT_QUEUE_SIZE; 	///< status/severity changes kept in memory per pv
 
 	void 									initialize				(void) override;
@@ -164,6 +166,7 @@ class EpicsInterface : public SlowControlsVInterface
 	///
   private:
 	void 									attachToContext			(void);
+	std::string 							getArchivedChannelsJSON	(void); ///< see getList("JSONdetails")
 	bool 									requestChannel			(const std::string& pvName);
 	std::set<std::string> 					getAlarmChannelNames	(void);
 	bool 									checkIfPVExists			(const std::string& pvName);
