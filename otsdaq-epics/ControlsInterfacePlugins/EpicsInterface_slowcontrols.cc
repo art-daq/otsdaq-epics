@@ -38,6 +38,8 @@ const std::string EpicsInterface::EPICS_MAJOR_ALARM 	= "MAJOR";
 const size_t EpicsInterface::MAX_CHART_POINTS   		= 5000;
 const size_t EpicsInterface::MAX_ALERT_QUEUE_SIZE = 10;
 const size_t EpicsInterface::CHART_BUCKET_COUNT 		= 800;
+const double EpicsInterface::SAMPLED_HISTORY_SECONDS 	= 24 * 3600 + 600; 	///< a bit more than 24 h: the 24 h range of the pages, with rounded times, gives all the samples
+const size_t EpicsInterface::HISTORY_SAMPLE_COUNT 		= 300;
 
 // clang-format on
 
@@ -200,20 +202,16 @@ std::vector<std::string> EpicsInterface::getChannelList()
 	return pvList;
 }
 
+/// getList
+///	format JSON 		:= array of the names of the pvs of the plugin
+///	format JSONdetails 	:= the channels of the archiver database, with description, units and
+/// 							alarm limits, see getArchivedChannelsJSON()
 std::string EpicsInterface::getList(const std::string& format)
 {
+	if(format == "JSONdetails")
+		return getArchivedChannelsJSON();
+
 	std::string pvList;
-
-	std::string refreshRate = "";
-	PGresult*   res;
-	char        buffer[1024];
-
-	// pvList = "[\"None\"]";
-	// std::cout << "SUCA: Returning pvList as: " << pvList << __E__;
-	// return pvList;
-
-	__GEN_COUT__ << "Epics Interface now retrieving pvList!";
-
 	if(format == "JSON")
 	{
 		__GEN_COUT__ << "Getting list in JSON format! There are " << mapOfPVInfo_.size()
@@ -224,51 +222,10 @@ std::string EpicsInterface::getList(const std::string& format)
 			__GEN_SS_THROW__;
 		}
 
-		// pvList = "{\"PVList\" : [";
 		pvList = "[";
-		for(auto it = mapOfPVInfo_.begin(); it != mapOfPVInfo_.end(); it++)
-		{
-			if(dcsArchiveDbConnStatus_ == 1)
-			{
-				res = PQexec(dcsArchiveDbConn, buffer);
-				/*int num = */ snprintf(
-				    buffer,
-				    sizeof(buffer),
-				    "SELECT smpl_mode_id, smpl_per FROM channel WHERE name = '%s'",
-				    (it->first).c_str());
-
-				if(PQresultStatus(res) == PGRES_TUPLES_OK)
-				{
-					int smplMode = 0;
-					try
-					{
-						smplMode = std::stoi(PQgetvalue(res, 0, 0));
-					}
-					catch(const std::exception& e)
-					{
-					}
-					if(smplMode == 2)
-						refreshRate = PQgetvalue(res, 0, 1);
-					PQclear(res);
-					__GEN_COUT__
-					    << "getList() \"sample rate\" SELECT result: " << it->first << ":"
-					    << refreshRate << " (smpl_mode_id = " << smplMode << ")" << __E__;
-				}
-				else
-				{
-					__GEN_COUT__ << "SELECT failed: " << PQerrorMessage(dcsArchiveDbConn)
-					             << __E__;
-					PQclear(res);
-				}
-			}
-			// pvList += "\"" + it->first + ":" + refreshRate + "\", ";
-			pvList += "\"" + it->first + "\", ";
-			//__GEN_COUT__ << it->first << __E__;
-		}
-		pvList.resize(pvList.size() - 2);
-		pvList += "]";  //}";
-		__GEN_COUT__ << pvList << __E__;
-		return pvList;
+		for(const auto& pv : mapOfPVInfo_)
+			pvList += std::string(pvList.size() > 1 ? ", \"" : "\"") + pv.first + "\"";
+		pvList += "]";
 	}
 	return pvList;
 }
@@ -1839,17 +1796,68 @@ PGconn* connectArchiveReader(std::string& problem)
 }  // namespace
 
 //========================================================================================================================
+/// getArchivedChannelsJSON
+///	Returns the channels of the archiver database (CSS/Phoebus RDB schema), sorted by
+/// 	name, as JSON object:
+///		channels 	:= array of [name, description, units, lowAlarmLimit, highAlarmLimit]
+///						(units and limits from the archived display metadata, if any)
+///		problem 	:= empty, or the reason why there are no channels
+///
+///	One query, with one short-lived read-only connection, see connectArchiveReader().
+///	Note: the pvs of the plugin are the channels of the archiver at initialize, see getList("JSON").
+std::string EpicsInterface::getArchivedChannelsJSON(void)
+{
+	std::string channels, problem;
+	PGconn*     connection = connectArchiveReader(problem);
+	if(problem == "")
+	{
+		PGresult* res = PQexec(
+		    connection,
+		    "SELECT c.name, c.descr, m.unit, m.low_alarm_lmt, m.high_alarm_lmt FROM "
+		    "channel c LEFT JOIN num_metadata m USING (channel_id) ORDER BY c.name");
+		if(PQresultStatus(res) != PGRES_TUPLES_OK)
+			problem = "query failed: " + firstLine(PQresultErrorMessage(res));
+		else
+		{
+			channels.reserve(PQntuples(res) * 80);
+			for(int i = 0; i < PQntuples(res); ++i)
+				channels +=
+				    std::string(i ? ",[\"" : "[\"") + escapeJSON(PQgetvalue(res, i, 0)) +
+				    "\",\"" + escapeJSON(PQgetvalue(res, i, 1)) + "\",\"" +
+				    escapeJSON(PQgetvalue(res, i, 2)) + "\"," + getJSONNumber(res, i, 3) +
+				    "," + getJSONNumber(res, i, 4) + "]";
+		}
+		PQclear(res);
+	}
+	if(connection)
+		PQfinish(connection);
+
+	if(problem != "")
+	{
+		__GEN_COUT__ << "No archived channel list: " << problem << __E__;
+		channels = "";
+	}
+	return "{\"channels\":[" + channels + "],\"problem\":\"" + escapeJSON(problem) +
+	       "\"}";
+}  // end getArchivedChannelsJSON()
+
+//========================================================================================================================
 /// getChannelHistoryJSON
 ///	Returns the history of the pv, read from the archiver database (CSS/Phoebus RDB
 /// 	schema), as JSON object:
 ///		points 				:= array of [time, value, minimum, maximum], oldest first. The first point
 ///								is the last sample before the time window (its value holds into the window).
 ///		reducedToBuckets 	:= true if points are the mean (and minimum, maximum) of time buckets
+///		sampled 			:= true if points are samples at regular times (long time window)
 ///		archiveProblem 		:= empty, or the reason why there are no points
 ///		units, lowLimit, highLimit := from the archived display metadata (alarm limits), if any
 ///
 ///	When there are more than MAX_CHART_POINTS samples in the time window, the samples
 /// 	are reduced by the database to CHART_BUCKET_COUNT buckets of mean, minimum and maximum.
+///	A time window longer than SAMPLED_HISTORY_SECONDS is read as HISTORY_SAMPLE_COUNT samples
+/// 	instead: at regular times, the last sample until then (each found through the index).
+/// 	Reading all the samples costs about one disk read per sample, which can take minutes
+/// 	for some days; a shorter window (e.g. after a zoom) gives again all the samples.
 ///
 ///	One short-lived read-only connection is opened per call, so this is independent of
 /// 	the state of the plugin (and of its database connections), see connectArchiveReader().
@@ -1858,7 +1866,7 @@ std::string EpicsInterface::getChannelHistoryJSON(const std::string& pvName,
                                                   double             endTime)
 {
 	std::string points, meta, problem;
-	bool        reducedToBuckets = false;
+	bool        reducedToBuckets = false, sampled = false;
 
 	// Note: the archive engine marks the times without a value (e.g., pv disconnected or
 	//	archive engine stopped) with samples that have a special status and a meaningless
@@ -1942,6 +1950,30 @@ std::string EpicsInterface::getChannelHistoryJSON(const std::string& pvName,
 			break;
 		appendPoints(points, first, res);
 
+		if(endTime - startTime > SAMPLED_HISTORY_SECONDS)
+		{
+			// at each of the regular times, the last sample of the window until then
+			//	(DISTINCT, since a sample can be the last one for several times)
+			if(!query(
+			       "SELECT DISTINCT ON (s.smpl_time) extract(epoch FROM s.smpl_time), " +
+			           VALUE + " FROM generate_series(1, " +
+			           std::to_string(HISTORY_SAMPLE_COUNT) +
+			           ") AS g(i) CROSS JOIN LATERAL (SELECT smpl_time, status_id, "
+			           "float_val, num_val FROM sample WHERE channel_id = $1 AND "
+			           "smpl_time "
+			           ">= to_timestamp($2::double precision) AND smpl_time <= "
+			           "to_timestamp($2::double precision + g.i * $3::double precision) "
+			           "ORDER BY channel_id DESC, smpl_time DESC LIMIT 1) AS s ORDER BY "
+			           "s.smpl_time",
+			       {channelId,
+			        from,
+			        std::to_string((endTime - startTime) / HISTORY_SAMPLE_COUNT)}))
+				break;
+			appendPoints(points, first, res);
+			sampled = true;
+			break;
+		}
+
 		if(!query("SELECT extract(epoch FROM smpl_time), " + VALUE +
 		              " FROM sample WHERE channel_id = $1 AND smpl_time >= "
 		              "to_timestamp($2::double precision) AND smpl_time <= "
@@ -1990,7 +2022,8 @@ std::string EpicsInterface::getChannelHistoryJSON(const std::string& pvName,
 
 	return "{" + meta + "\"pv\":\"" + escapeJSON(pvName) + "\",\"points\":[" + points +
 	       "],\"reducedToBuckets\":" + (reducedToBuckets ? "true" : "false") +
-	       ",\"archiveProblem\":\"" + escapeJSON(problem) + "\"}";
+	       ",\"sampled\":" + (sampled ? "true" : "false") + ",\"archiveProblem\":\"" +
+	       escapeJSON(problem) + "\"}";
 }  // end getChannelHistoryJSON()
 
 //========================================================================================================================
