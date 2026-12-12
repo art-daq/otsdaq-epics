@@ -20,6 +20,8 @@
 /// EpicsWebClient
 #pragma GCC diagnostic pop
 
+#include <fcntl.h>  //for the http request to the archive engine
+#include <poll.h>
 #include <cmath>    //for isfinite
 #include <cstring>  //for strnlen
 
@@ -40,6 +42,8 @@ const size_t EpicsInterface::MAX_ALERT_QUEUE_SIZE = 10;
 const size_t EpicsInterface::CHART_BUCKET_COUNT 		= 800;
 const double EpicsInterface::SAMPLED_HISTORY_SECONDS 	= 24 * 3600 + 600; 	///< a bit more than 24 h: the 24 h range of the pages, with rounded times, gives all the samples
 const size_t EpicsInterface::HISTORY_SAMPLE_COUNT 		= 300;
+const time_t EpicsInterface::ARCHIVER_CHECK_PERIOD_S 	= 60;
+const time_t EpicsInterface::ARCHIVE_MAX_DELAY_S 		= 15 * 60; 	///< longer than the scan periods of the archive engine (up to 5 min) and its write period
 
 // clang-format on
 
@@ -184,9 +188,11 @@ void EpicsInterface::destroy()
 void EpicsInterface::initialize()
 {
 	__GEN_COUT__ << "Epics Interface now initializing!";
+	pvListLoaded_ = false;
 	destroy();
 	dbSystemLogin();
 	loadListOfPVs();
+	pvListLoaded_ = true;
 	return;
 }
 
@@ -206,10 +212,17 @@ std::vector<std::string> EpicsInterface::getChannelList()
 ///	format JSON 		:= array of the names of the pvs of the plugin
 ///	format JSONdetails 	:= the channels of the archiver database, with description, units and
 /// 							alarm limits, see getArchivedChannelsJSON()
+///	format archiverStatus?pvs=<pv>,<pv>...&engineURL=<url>
+///						:= the result of the check that the archiver is working, see
+///							getArchiverStatusJSON()
 std::string EpicsInterface::getList(const std::string& format)
 {
 	if(format == "JSONdetails")
 		return getArchivedChannelsJSON();
+	if(format.compare(0, 14, "archiverStatus") == 0)
+		return getArchiverStatusJSON(format.find('?') == std::string::npos
+		                                 ? ""
+		                                 : format.substr(format.find('?') + 1));
 
 	std::string pvList;
 	if(format == "JSON")
@@ -1793,6 +1806,166 @@ PGconn* connectArchiveReader(std::string& problem)
 		problem = "cannot connect: " + firstLine(PQerrorMessage(connection));
 	return connection;
 }  // end connectArchiveReader()
+
+//==============================================================================
+/// returns the body of the reply to an HTTP GET of url (http://host[:port][/path]), and
+/// 	sets problem on failure; waits at most timeoutSeconds for the connection and for
+/// 	each part of the reply
+std::string httpGet(const std::string& url, int timeoutSeconds, std::string& problem)
+{
+	const std::string PREFIX = "http://";
+	if(url.compare(0, PREFIX.size(), PREFIX) != 0)
+	{
+		problem = "not an http:// url: '" + url + "'";
+		return "";
+	}
+	std::string hostPort = url.substr(PREFIX.size()), path = "/";
+	if(hostPort.find('/') != std::string::npos)
+	{
+		path     = hostPort.substr(hostPort.find('/'));
+		hostPort = hostPort.substr(0, hostPort.find('/'));
+	}
+	std::string host = hostPort, port = "80";
+	if(hostPort.find(':') != std::string::npos)
+	{
+		host = hostPort.substr(0, hostPort.find(':'));
+		port = hostPort.substr(hostPort.find(':') + 1);
+	}
+
+	struct addrinfo hints = {}, *addresses = nullptr;
+	hints.ai_family   = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	const int error   = getaddrinfo(host.c_str(), port.c_str(), &hints, &addresses);
+	if(error != 0)
+	{
+		problem = "cannot resolve " + host + ": " + gai_strerror(error);
+		return "";
+	}
+
+	int fd = -1;
+	for(struct addrinfo* address = addresses; address && fd < 0;
+	    address                  = address->ai_next)
+	{
+		fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+		if(fd < 0)
+			continue;
+		// connect without blocking, to wait at most timeoutSeconds
+		fcntl(fd, F_SETFL, O_NONBLOCK);
+		int connected = connect(fd, address->ai_addr, address->ai_addrlen);
+		if(connected < 0 && errno == EINPROGRESS)
+		{
+			struct pollfd pfd     = {fd, POLLOUT, 0};
+			int           soError = 0;
+			socklen_t     length  = sizeof(soError);
+			if(poll(&pfd, 1, timeoutSeconds * 1000) == 1 &&
+			   getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length) == 0 &&
+			   soError == 0)
+				connected = 0;
+		}
+		if(connected != 0)
+		{
+			close(fd);
+			fd = -1;
+		}
+	}
+	freeaddrinfo(addresses);
+	if(fd < 0)
+	{
+		problem = "cannot connect to " + hostPort;
+		return "";
+	}
+
+	const std::string request =
+	    "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+	std::string   reply;
+	size_t        sent = 0;
+	struct pollfd pfd  = {fd, POLLOUT, 0};
+	while(sent < request.size() && poll(&pfd, 1, timeoutSeconds * 1000) == 1)
+	{
+		const ssize_t count =
+		    send(fd, request.data() + sent, request.size() - sent, MSG_NOSIGNAL);
+		if(count <= 0)
+			break;
+		sent += count;
+	}
+	if(sent < request.size())
+		problem = "cannot send the request to " + hostPort;
+
+	char buffer[4096];
+	pfd.events = POLLIN;
+	while(problem == "" && reply.size() < (1 << 20))
+	{
+		if(poll(&pfd, 1, timeoutSeconds * 1000) != 1)
+		{
+			problem = "no reply from " + hostPort;
+			break;
+		}
+		const ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
+		if(count < 0 && (errno == EAGAIN || errno == EINTR))
+			continue;
+		if(count <= 0)
+			break;  // end of the reply
+		reply.append(buffer, count);
+	}
+	close(fd);
+	if(problem != "")
+		return "";
+
+	// e.g. "HTTP/1.1 200 OK"
+	const std::string statusLine = reply.substr(0, reply.find("\r\n"));
+	if(reply.compare(0, 5, "HTTP/") != 0 || reply.find("\r\n\r\n") == std::string::npos)
+	{
+		problem = "no HTTP reply from " + hostPort;
+		return "";
+	}
+	if(statusLine.find(" 200") == std::string::npos)
+	{
+		problem = hostPort + " replied '" + statusLine + "'";
+		return "";
+	}
+	return reply.substr(reply.find("\r\n\r\n") + 4);
+}  // end httpGet()
+
+//==============================================================================
+/// returns the text of the table cell next to the header cell label, e.g. RUNNING for
+/// 	<th>State</th><td>RUNNING</td> (as in the status page of the archive engine)
+std::string getHtmlTableValue(const std::string& html, const std::string& label)
+{
+	size_t start = html.find(">" + label + "</th>");
+	if(start != std::string::npos)
+		start = html.find("<td", start);
+	if(start != std::string::npos)
+		start = html.find('>', start);
+	const size_t end =
+	    start == std::string::npos ? std::string::npos : html.find("</td>", start);
+	if(end == std::string::npos)
+		return "";
+
+	std::string value;  // without the tags (e.g., <font>)
+	bool        inTag = false;
+	for(size_t i = start + 1; i < end; ++i)
+		if(html[i] == '<')
+			inTag = true;
+		else if(html[i] == '>')
+			inTag = false;
+		else if(!inTag)
+			value += html[i];
+	value.erase(0, value.find_first_not_of(" \t\r\n"));
+	value.erase(value.find_last_not_of(" \t\r\n") + 1);
+	return value;
+}  // end getHtmlTableValue()
+
+//==============================================================================
+/// returns the time of a time stamp of the archive engine (local time, e.g.
+/// 	"2026-12-12 11:49:56.990677680"), or -1 if not valid
+time_t getEngineTime(const std::string& timeStamp)
+{
+	struct tm tm = {};
+	if(strptime(timeStamp.c_str(), "%Y-%m-%d %H:%M:%S", &tm) == nullptr)
+		return -1;
+	tm.tm_isdst = -1;
+	return mktime(&tm);
+}  // end getEngineTime()
 }  // namespace
 
 //========================================================================================================================
@@ -1840,6 +2013,280 @@ std::string EpicsInterface::getArchivedChannelsJSON(void)
 	return "{\"channels\":[" + channels + "],\"problem\":\"" + escapeJSON(problem) +
 	       "\"}";
 }  // end getArchivedChannelsJSON()
+
+//========================================================================================================================
+/// getArchiverStatusJSON
+///	Returns the result of the last check that the archiver works, see checkArchiver(), and
+/// 	starts a new check in the background if the last one is older than
+/// 	ARCHIVER_CHECK_PERIOD_S: the caller never waits for the archive engine nor for the
+/// 	database, and nothing is checked while nobody asks.
+///
+///	Parameters (from the supervisor properties, e.g.
+/// 	"pvs=Mu2e:Weather:2:Age,Mu2e:Hall:iFixReader:Age&engineURL=http://host:4812/main"):
+///		pvs 		:= the reference pvs, that should change often, to check that the samples
+///						arrive in the database
+///		engineURL 	:= the status page of the archive engine; if empty, the one at port 4812
+///						of the database host (environment variable DCS_ARCHIVE_DATABASE_HOST)
+std::string EpicsInterface::getArchiverStatusJSON(const std::string& parameters)
+{
+	std::vector<std::string> pvNames;
+	std::string              engineURL;
+	for(const auto& parameter : StringMacros::getVectorFromString(parameters, {'&'}))
+	{
+		const size_t equal = parameter.find('=');
+		if(equal == std::string::npos)
+			continue;
+		if(parameter.substr(0, equal) == "pvs")
+		{
+			for(const auto& pvName : StringMacros::getVectorFromString(
+			        parameter.substr(equal + 1), {',', ';'}))
+				if(pvName != "")
+					pvNames.push_back(pvName);
+		}
+		else if(parameter.substr(0, equal) == "engineURL")
+			engineURL = parameter.substr(equal + 1);
+	}
+	if(engineURL == "" && getenv("DCS_ARCHIVE_DATABASE_HOST") != NULL)
+		engineURL =
+		    "http://" + std::string(getenv("DCS_ARCHIVE_DATABASE_HOST")) + ":4812/main";
+
+	std::lock_guard<std::mutex> lock(archiverCheckMutex_);
+	if(!archiverCheckRunning_ &&
+	   time(0) - archiverCheckStartTime_ >= ARCHIVER_CHECK_PERIOD_S)
+	{
+		archiverCheckRunning_   = true;
+		archiverCheckStartTime_ = time(0);
+		std::thread([this, pvNames, engineURL]() {
+			std::string result;
+			try
+			{
+				result = checkArchiver(pvNames, engineURL);
+			}
+			catch(const std::exception& e)
+			{
+				result = "{\"time\":" + std::to_string(time(0)) +
+				         ",\"status\":\"ERROR\",\"summary\":\"archiver check failed: " +
+				         escapeJSON(e.what()) + "\"}";
+			}
+			std::lock_guard<std::mutex> lock(archiverCheckMutex_);
+			archiverStatusJSON_   = result;
+			archiverCheckRunning_ = false;
+		}).detach();
+	}
+
+	if(archiverStatusJSON_ == "")  // first check still running
+		return "{\"time\":" + std::to_string(time(0)) +
+		       ",\"status\":\"CHECKING\",\"summary\":\"checking the archiver...\"}";
+	return archiverStatusJSON_;
+}  // end getArchiverStatusJSON()
+
+//========================================================================================================================
+/// checkArchiver
+///	Checks that the archiver works, and returns the result as JSON object:
+///		time 		:= of the check [s since epoch]
+///		status 		:= OK, WARNING (e.g., a reference pv could not be verified) or ERROR
+///		summary 	:= one line for the shifter
+///		engine 		:= {url, state, writeState, lastWritten, secondsSinceWrite, channels,
+///						disconnected, problem} from the status page of the archive engine
+///		pvs 		:= array of {name, state, live, archived, text} for the reference pvs:
+///						live and archived are the times [s since epoch] of the live value and
+///						of the last archived sample, state is one of
+///						OK, NOT_ARCHIVED (error), NOT_IN_ARCHIVER (warning) and
+///						NOT_VERIFIED (e.g., the pv is not changing or not connected)
+///		maxDelay 	:= ARCHIVE_MAX_DELAY_S
+///
+///	It is an ERROR if the archive engine is not running, cannot write, or did not write
+/// 	for a few write periods, if the database cannot be read, or if a reference pv
+/// 	changed (live value) more than ARCHIVE_MAX_DELAY_S after its last archived sample.
+std::string EpicsInterface::checkArchiver(const std::vector<std::string>& pvNames,
+                                          const std::string&              engineURL)
+{
+	std::vector<std::string> problems, warnings;  // for the summary
+
+	// live values first: this starts the connection of the pvs not subscribed to yet,
+	//	so that their values are known when read again at the end
+	if(pvListLoaded_)
+		for(const auto& pvName : pvNames)
+			getCurrentValue(pvName);
+
+	// 1. the archive engine, from its status page
+	std::string engineJSON, engineProblem;
+	double      secondsSinceWrite = -1;
+	{
+		const std::string html        = httpGet(engineURL, 10, engineProblem);
+		const std::string state       = getHtmlTableValue(html, "State");
+		const std::string writeState  = getHtmlTableValue(html, "Write State");
+		const std::string lastWritten = getHtmlTableValue(html, "Last Written");
+		if(engineProblem == "")
+		{
+			// the time of the page (at its end, e.g. "<address>2026-12-12 11:50:00.868"),
+			//	so that the clock and time zone of this host do not matter
+			std::string pageTime;
+			if(html.find("<address>") != std::string::npos)
+			{
+				pageTime = html.substr(html.find("<address>") + 9, 80);
+				pageTime.erase(0, pageTime.find_first_not_of(" \t\r\n"));
+			}
+			const time_t pageSeconds  = getEngineTime(pageTime),
+			             writeSeconds = getEngineTime(lastWritten);
+			const double writePeriod =
+			    strtod(getHtmlTableValue(html, "Write Period").c_str(), nullptr);
+			const double maxSeconds = std::max(120.0, 4 * writePeriod);
+			if(pageSeconds >= 0 && writeSeconds >= 0)
+				secondsSinceWrite = difftime(pageSeconds, writeSeconds);
+
+			if(state == "")
+				engineProblem = "not an archive engine status page: " + engineURL;
+			else if(state != "RUNNING")
+				engineProblem = "state is " + state;
+			else if(writeState != "OK")
+				engineProblem = "write state is " + writeState;
+			else if(secondsSinceWrite < 0)
+				engineProblem = "last write time is unknown ('" + lastWritten + "')";
+			else if(secondsSinceWrite > maxSeconds)
+				engineProblem = "no write for " + std::to_string((int)secondsSinceWrite) +
+				                " s (last at " + lastWritten.substr(0, 19) + ")";
+		}
+		if(engineProblem != "")
+			problems.push_back("archive engine: " + engineProblem);
+
+		engineJSON = "{\"url\":\"" + escapeJSON(engineURL) + "\",\"state\":\"" +
+		             escapeJSON(state) + "\",\"writeState\":\"" + escapeJSON(writeState) +
+		             "\",\"lastWritten\":\"" + escapeJSON(lastWritten.substr(0, 19)) +
+		             "\",\"secondsSinceWrite\":" +
+		             (secondsSinceWrite < 0 ? std::string("null")
+		                                    : std::to_string((int)secondsSinceWrite)) +
+		             ",\"channels\":\"" +
+		             escapeJSON(getHtmlTableValue(html, "Channels")) +
+		             "\",\"disconnected\":\"" +
+		             escapeJSON(getHtmlTableValue(html, "Disconnected")) +
+		             "\",\"problem\":\"" + escapeJSON(engineProblem) + "\"}";
+	}
+
+	// 2. the last archived sample of the reference pvs, with one query
+	std::map<std::string, double> archivedTimes;
+	std::string                   databaseProblem;
+	if(pvNames.size())
+	{
+		PGconn* connection = connectArchiveReader(databaseProblem);
+		if(databaseProblem == "")
+		{
+			const std::string names    = StringMacros::vectorToString(pvNames, ",");
+			const char*       values[] = {names.c_str()};
+			PGresult*         res      = PQexecParams(
+			    connection,
+			    "SELECT c.name, extract(epoch FROM s.smpl_time) FROM channel c CROSS "
+			    "JOIN "
+			    "LATERAL (SELECT smpl_time FROM sample WHERE channel_id = c.channel_id "
+			    "ORDER BY channel_id DESC, smpl_time DESC LIMIT 1) AS s WHERE c.name = "
+			    "ANY(string_to_array($1, ','))",
+			    1,
+			    nullptr /*paramTypes*/,
+			    values,
+			    nullptr /*paramLengths*/,
+			    nullptr /*paramFormats*/,
+			    0 /*resultFormat text*/);
+			if(PQresultStatus(res) != PGRES_TUPLES_OK)
+				databaseProblem = "query failed: " + firstLine(PQresultErrorMessage(res));
+			else
+				for(int i = 0; i < PQntuples(res); ++i)
+				{
+					const double archivedTime = strtod(PQgetvalue(res, i, 1), nullptr);
+					double&      latest       = archivedTimes[PQgetvalue(res, i, 0)];
+					latest                    = std::max(latest, archivedTime);
+				}
+			PQclear(res);
+		}
+		if(connection)
+			PQfinish(connection);
+		if(databaseProblem != "")
+			problems.push_back("archiver database: " + databaseProblem);
+	}
+	else
+		warnings.push_back("no reference pvs (supervisor property ArchiverCheckPVs)");
+
+	// 3. each reference pv: a changing live value must be archived
+	const time_t now = time(0);
+	std::string  pvsJSON;
+	size_t       verified = 0;
+	for(const auto& pvName : pvNames)
+	{
+		double liveTime = -1;
+		if(pvListLoaded_)
+		{
+			const auto value = getCurrentValue(pvName);  // time, value, status, severity
+			char*      end   = nullptr;
+			liveTime         = strtod(value[0].c_str(), &end);
+			if(end == value[0].c_str() || liveTime <= 0)
+				liveTime = -1;
+		}
+		const auto   archived = archivedTimes.find(pvName);
+		const double archivedTime =
+		    archived == archivedTimes.end() ? -1 : archived->second;
+
+		std::string state = "NOT_VERIFIED", text;
+		if(databaseProblem != "")
+			text = "archiver database not readable";
+		else if(archivedTime < 0)
+		{
+			state = "NOT_IN_ARCHIVER";
+			text  = "no archived sample: is the name right, is it in the archiver?";
+			warnings.push_back(pvName + " is not in the archiver");
+		}
+		else if(!pvListLoaded_)
+			text = "the controls plugin is still initializing";
+		else if(liveTime < 0)
+			text = "no live value (not connected?)";
+		else if(liveTime - archivedTime > ARCHIVE_MAX_DELAY_S)
+		{
+			state = "NOT_ARCHIVED";
+			text  = "changed after its last archived sample";
+			problems.push_back(pvName + " is not archived");
+		}
+		else if(now - liveTime > ARCHIVE_MAX_DELAY_S)
+			text = "not changing";
+		else
+		{
+			state = "OK";
+			++verified;
+		}
+
+		pvsJSON +=
+		    std::string(pvsJSON.size() ? "," : "") + "{\"name\":\"" + escapeJSON(pvName) +
+		    "\",\"state\":\"" + state + "\",\"live\":" +
+		    (liveTime < 0 ? std::string("null") : std::to_string((long long)liveTime)) +
+		    ",\"archived\":" +
+		    (archivedTime < 0 ? std::string("null")
+		                      : std::to_string((long long)archivedTime)) +
+		    ",\"text\":\"" + escapeJSON(text) + "\"}";
+	}
+	if(pvNames.size() && !verified && problems.empty())
+		warnings.push_back("none of the reference pvs could be verified");
+
+	std::string status = "OK", summary;
+	if(problems.size())
+	{
+		status  = "ERROR";
+		summary = StringMacros::vectorToString(problems, "; ");
+	}
+	else if(warnings.size())
+	{
+		status  = "WARNING";
+		summary = StringMacros::vectorToString(warnings, "; ");
+	}
+	else
+		summary = "archive engine running, last write " +
+		          std::to_string((int)secondsSinceWrite) + " s ago; " +
+		          std::to_string(verified) + " of " + std::to_string(pvNames.size()) +
+		          " reference pvs archived";
+	if(status != "OK")
+		__GEN_COUT__ << "Archiver check " << status << ": " << summary << __E__;
+
+	return "{\"time\":" + std::to_string(now) + ",\"status\":\"" + status +
+	       "\",\"summary\":\"" + escapeJSON(summary) + "\",\"engine\":" + engineJSON +
+	       ",\"pvs\":[" + pvsJSON +
+	       "],\"maxDelay\":" + std::to_string(ARCHIVE_MAX_DELAY_S) + "}";
+}  // end checkArchiver()
 
 //========================================================================================================================
 /// getChannelHistoryJSON

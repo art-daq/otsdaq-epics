@@ -1,6 +1,7 @@
 #ifndef _ots_EpicsInterface_h
 #define _ots_EpicsInterface_h
 
+#include <atomic>
 #include <ctime>
 #include <fstream>
 #include <map>
@@ -125,6 +126,8 @@ class EpicsInterface : public SlowControlsVInterface
 	static const double 					SAMPLED_HISTORY_SECONDS; 	///< a longer history is read as samples at regular times
 	static const size_t 					HISTORY_SAMPLE_COUNT; 		///< number of those times
 	static const size_t 					MAX_ALERT_QUEUE_SIZE; 	///< status/severity changes kept in memory per pv
+	static const time_t 					ARCHIVER_CHECK_PERIOD_S; 	///< the archiver check is repeated at most this often, see getArchiverStatusJSON()
+	static const time_t 					ARCHIVE_MAX_DELAY_S; 		///< a changing pv must be archived within this delay
 
 	void 									initialize				(void) override;
 	void 									destroy					(void);
@@ -167,6 +170,8 @@ class EpicsInterface : public SlowControlsVInterface
   private:
 	void 									attachToContext			(void);
 	std::string 							getArchivedChannelsJSON	(void); ///< see getList("JSONdetails")
+	std::string 							getArchiverStatusJSON	(const std::string& parameters); ///< see getList("archiverStatus")
+	std::string 							checkArchiver			(const std::vector<std::string>& pvNames, const std::string& engineURL);
 	bool 									requestChannel			(const std::string& pvName);
 	std::set<std::string> 					getAlarmChannelNames	(void);
 	bool 									checkIfPVExists			(const std::string& pvName);
@@ -200,6 +205,12 @@ class EpicsInterface : public SlowControlsVInterface
 	std::mutex 								requestChannelMutex_; 	///< protects the creation of channels on demand
 	bool 									subscribeAllAtInit_ = false; ///< the switch between subscribing to all PVs at initialize() or on demand, see constructor
 	std::string 							loginErrorMsg_;
+	std::atomic<bool> 						pvListLoaded_{false}; 	///< mapOfPVInfo_ is complete, i.e. initialize() is done
+
+	std::mutex 								archiverCheckMutex_; 	///< protects the archiver check members below
+	std::string 							archiverStatusJSON_; 	///< result of the last archiver check
+	time_t 									archiverCheckStartTime_ = 0;
+	bool 									archiverCheckRunning_ = false;
 };
 // clang-format on
 }  // namespace ots
