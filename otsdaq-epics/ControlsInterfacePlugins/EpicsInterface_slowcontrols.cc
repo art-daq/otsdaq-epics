@@ -20,7 +20,8 @@
 /// EpicsWebClient
 #pragma GCC diagnostic pop
 
-#include <cmath>  //for isfinite
+#include <cmath>    //for isfinite
+#include <cstring>  //for strnlen
 
 // clang-format off
 #define DEBUG false
@@ -391,6 +392,15 @@ void EpicsInterface::eventCallback(struct event_handler_args eha)
 			        ca_name(eha.chid),
 			        std::to_string(
 			            *((double*)eha.dbr)));  // write the PV's value to records
+			break;
+		case DBR_CHAR:
+			// an array of characters (e.g., a waveform record with FTVL CHAR): the text, up
+			//	to the first null character
+			((EpicsInterface*)eha.usr)
+			    ->writePVValueToRecord(
+			        ca_name(eha.chid),
+			        std::string((const char*)eha.dbr,
+			                    strnlen((const char*)eha.dbr, eha.count)));
 			break;
 		case DBR_STS_STRING:
 			if(DEBUG)
@@ -1002,17 +1012,22 @@ void EpicsInterface::subscribeToChannel(const std::string& pvName,
 	// the value is kept as text: eventCallback() converts DBR_DOUBLE, any other type is
 	//	taken as a string, so an enum PV is read as the name of its state (e.g. ON, as
 	//	caget shows it) and the other numeric types as double
-	const chtype fieldType = mapOfPVInfo_.find(pvName)->second->channelType;
-	SEVCHK(
-	    ca_create_subscription(
-	        (fieldType == DBF_STRING || fieldType == DBF_ENUM) ? DBR_STRING : DBR_DOUBLE,
-	        1,
-	        mapOfPVInfo_.find(pvName)->second->channelID,
-	        DBE_VALUE | DBE_ALARM | DBE_PROPERTY,
-	        eventCallback,
-	        this,
-	        &(mapOfPVInfo_.find(pvName)->second->eventID)),
-	    "EpicsInterface::subscribeToChannel() : ca_create_subscription value");
+	//	An array of characters (e.g., a waveform record with FTVL CHAR) is read as text.
+	const chtype   fieldType = mapOfPVInfo_.find(pvName)->second->channelType;
+	const unsigned elementCount =
+	    ca_element_count(mapOfPVInfo_.find(pvName)->second->channelID);
+	const bool isText = fieldType == DBF_CHAR && elementCount > 1;
+	SEVCHK(ca_create_subscription(
+	           isText ? DBR_CHAR
+	                  : ((fieldType == DBF_STRING || fieldType == DBF_ENUM) ? DBR_STRING
+	                                                                        : DBR_DOUBLE),
+	           isText ? elementCount : 1,
+	           mapOfPVInfo_.find(pvName)->second->channelID,
+	           DBE_VALUE | DBE_ALARM | DBE_PROPERTY,
+	           eventCallback,
+	           this,
+	           &(mapOfPVInfo_.find(pvName)->second->eventID)),
+	       "EpicsInterface::subscribeToChannel() : ca_create_subscription value");
 
 	// status and severity, with the timestamp of the pv
 	SEVCHK(ca_create_subscription(DBR_TIME_DOUBLE,
@@ -2037,14 +2052,21 @@ std::string EpicsInterface::setChannelValue(const std::string& pvName,
 ///	Returns the most recent entries (newest first) of the history of the Phoebus alarm
 /// 	system, as JSON object:
 ///		type 		:= commands (e.g., acknowledge, with user and host), states (alarm state
-///						changes of the pvs) or configs (alarm configuration changes)
+///						changes of the pvs), configs (alarm configuration changes),
+///						texts (values of the text pvs of the alarms, e.g. the ots errors) or
+///						alarmText (the text of one alarm, see below)
 ///		columns 	:= array of column names; time and alarmTime are [s since epoch]
 ///		rows 		:= array of rows, each an array with one value per column
 ///		problem 	:= empty, or the reason why there are no rows
 ///
 ///	The history is written by the alarm logger (mu2e-dcs apps/AlarmLogger, Kafka to
-/// 	PostgreSQL) in three tables of the archiver database: public.alarm_command_log,
-/// 	public.alarm_state_log and public.alarm_config_log.
+/// 	PostgreSQL) in tables of the archiver database: public.alarm_command_log,
+/// 	public.alarm_state_log, public.alarm_config_log and public.alarm_text_log (time is
+/// 	the timestamp of the value of the text pv).
+///
+///	For type alarmText, the filter is "<text pv> <alarm time [s since epoch]>" and the
+/// 	row (if any) is the text written when the alarm was raised, i.e. within
+/// 	ALARM_TEXT_TOLERANCE_S of the alarm time (the closest one).
 ///	Note: the query text is made only of constants, the filter is a query parameter.
 ///
 ///	The filter is searched in all the commands and configuration changes, but only in
@@ -2056,7 +2078,11 @@ std::string EpicsInterface::getAlarmHistoryJSON(const std::string& type,
                                                 size_t             maxRows)
 {
 	const size_t MAX_ALARM_STATES_SEARCHED = 200000;
-	std::string  columns, rows, problem, fields, searchFields, table;
+	const double ALARM_TEXT_TOLERANCE_S =
+	    2;  // the text is written just before the alarm pv
+	std::string columns, rows, problem, fields, searchFields, table,
+	    timeField                       = "kafka_time";
+	std::vector<std::string> parameters = {filter};
 
 	if(type == "commands")
 	{
@@ -2085,6 +2111,25 @@ std::string EpicsInterface::getAlarmHistoryJSON(const std::string& type,
 		searchFields = "config, path, action, username, host";
 		table        = "public.alarm_config_log";
 	}
+	else if(type == "texts" || type == "alarmText")
+	{
+		columns      = "\"time\",\"pv\",\"text\"";
+		fields       = "pv, text";
+		searchFields = "pv, text";
+		table        = "public.alarm_text_log";
+		timeField    = "pv_time";
+		if(type == "alarmText")
+		{
+			const size_t space = filter.rfind(' ');
+			parameters = {filter.substr(0, space == std::string::npos ? 0 : space),
+			              space == std::string::npos ? "" : filter.substr(space + 1)};
+			if(parameters[0] == "" ||
+			   parameters[1].find_first_not_of("0123456789.") != std::string::npos ||
+			   parameters[1] == "")
+				problem = "illegal alarm text filter '" + filter +
+				          "', expected '<text pv> <alarm time>'";
+		}
+	}
 	else
 		problem = "illegal alarm history type '" + type + "'";
 
@@ -2099,24 +2144,39 @@ std::string EpicsInterface::getAlarmHistoryJSON(const std::string& type,
 	{
 		// Note: position() and not LIKE, so that the filter has no special characters;
 		//	newest first by id, i.e. by primary key and in the order of logging.
+		const std::string tolerance = std::to_string(ALARM_TEXT_TOLERANCE_S);
 		const std::string sql =
-		    "SELECT extract(epoch FROM kafka_time), " + fields + " FROM " + table +
-		    " WHERE ($1 = '' OR position(lower($1) in lower(concat_ws(' ', " +
-		    searchFields + "))) > 0)" +
-		    // the state changes can be millions, so bound the search to the most recent ones
-		    (type == "states" ? " AND id > (SELECT max(id) FROM " + table + ") - " +
-		                            std::to_string(MAX_ALARM_STATES_SEARCHED)
-		                      : std::string("")) +
-		    " ORDER BY id DESC LIMIT " + std::to_string(maxRows);
-		const char* const values[] = {filter.c_str()};
-		res                        = PQexecParams(connection,
-		                                          sql.c_str(),
-		                                          1,
-		                                          nullptr /*paramTypes*/,
-		                                          values,
-		                                          nullptr /*paramLengths*/,
-		                                          nullptr /*paramFormats*/,
-		                                          0 /*resultFormat text*/);
+		    type == "alarmText"
+		        // the text closest to the alarm time, within the tolerance
+		        ? "SELECT extract(epoch FROM pv_time), " + fields + " FROM " + table +
+		              " WHERE pv = $1 AND pv_time >= to_timestamp($2::double precision "
+		              "- " +
+		              tolerance +
+		              ") AND pv_time <= to_timestamp($2::double precision + " +
+		              tolerance +
+		              ") ORDER BY abs(extract(epoch FROM pv_time) - $2::double "
+		              "precision) LIMIT 1"
+		        : "SELECT extract(epoch FROM " + timeField + "), " + fields + " FROM " +
+		              table +
+		              " WHERE ($1 = '' OR position(lower($1) in lower(concat_ws(' ', " +
+		              searchFields + "))) > 0)" +
+		              // the state changes can be millions, so bound the search to the most recent ones
+		              (type == "states" || type == "texts"
+		                   ? " AND id > (SELECT max(id) FROM " + table + ") - " +
+		                         std::to_string(MAX_ALARM_STATES_SEARCHED)
+		                   : std::string("")) +
+		              " ORDER BY id DESC LIMIT " + std::to_string(maxRows);
+		std::vector<const char*> values;
+		for(const auto& parameter : parameters)
+			values.push_back(parameter.c_str());
+		res = PQexecParams(connection,
+		                   sql.c_str(),
+		                   values.size(),
+		                   nullptr /*paramTypes*/,
+		                   values.data(),
+		                   nullptr /*paramLengths*/,
+		                   nullptr /*paramFormats*/,
+		                   0 /*resultFormat text*/);
 		if(PQresultStatus(res) != PGRES_TUPLES_OK)
 			problem = "query failed: " + firstLine(PQresultErrorMessage(res));
 		else
